@@ -422,6 +422,14 @@ func (h *handshake) synRcvdState(s *segment) tcpip.Error {
 		h.iss = iss
 	}
 
+	// A retried peer SYN falls behind the receive window. Use its newer
+	// timestamp in the next SYN-ACK so the peer can sample the retry's RTT.
+	if !h.active && s.flags == header.TCPFlagSyn && s.sequenceNumber == h.ackNum-1 &&
+		s.payloadSize() == 0 && h.sendSYNOpts.TS && s.parsedOptions.TS &&
+		seqnum.Value(h.sendSYNOpts.TSEcr).LessThan(seqnum.Value(s.parsedOptions.TSVal)) {
+		h.sendSYNOpts.TSEcr = s.parsedOptions.TSVal
+	}
+
 	// RFC 793, Section 3.9, page 69, states that in the SYN-RCVD state, a
 	// sequence number outside of the window causes an ACK with the proper seq
 	// number and "After sending the acknowledgment, drop the unacceptable
