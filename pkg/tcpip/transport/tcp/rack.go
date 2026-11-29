@@ -244,6 +244,10 @@ func (s *sender) schedulePTO() {
 			pto = s.resendTimer.target.Sub(now)
 		}
 		s.resendTimer.disable()
+	} else {
+		// An idle sender can schedule its first PTO without first arming RTO.
+		// Cap it at the RTO that would otherwise start now (RFC 8985 §7.2).
+		pto = min(pto, s.RTO)
 	}
 
 	s.probeTimer.enable(pto)
