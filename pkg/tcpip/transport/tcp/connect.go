@@ -1271,6 +1271,13 @@ func (e *Endpoint) handleReset(s *segment) (ok bool, err tcpip.Error) {
 // +checklocksexclude:e.snd.rtt.rttMutex
 func (e *Endpoint) handleSegmentsLocked() tcpip.Error {
 	sndUna := e.snd.SndUna
+	// deferRem: the batch remainder of the turn's newest in-order data. ackDue:
+	// the turn handled a flow's last segment of a batch, a segment of no batch
+	// (a trailing pure ACK ends its batch too) or in-order progress that may not
+	// wait (a filled hole, a FIN), so it acknowledges as before, even if a newer
+	// batch's segments follow in the same turn.
+	var deferRem stack.TCPBatchRemainder
+	ackDue := false
 	for i := 0; i < maxSegmentsPerWake; i++ {
 		if state := e.EndpointState(); state.closed() || state == StateTimeWait || state == StateError {
 			return nil
@@ -1279,6 +1286,9 @@ func (e *Endpoint) handleSegmentsLocked() tcpip.Error {
 		if s == nil {
 			break
 		}
+		batch := s.pkt.TCPBatch
+		rcvNxt := e.rcv.RcvNxt
+		deferrableEnd, deferrable := e.batchAckCandidateLocked(s)
 		cont, err := e.handleSegmentLocked(s)
 		s.DecRef()
 		if err != nil {
@@ -1286,6 +1296,16 @@ func (e *Endpoint) handleSegmentsLocked() tcpip.Error {
 		}
 		if !cont {
 			return nil
+		}
+		if !batch.Injected || batch.Packets == 0 {
+			// Nothing the batch promised remains for this flow.
+			ackDue = true
+		} else if e.rcv.RcvNxt != rcvNxt {
+			if deferrable && e.rcv.RcvNxt == deferrableEnd {
+				deferRem = batch
+			} else {
+				ackDue = true
+			}
 		}
 	}
 
@@ -1301,13 +1321,103 @@ func (e *Endpoint) handleSegmentsLocked() tcpip.Error {
 	}
 
 	// Send an ACK for all processed packets if needed.
+	// In-order data of an injected batch may leave it to the flow's next
+	// segment of that batch (ackDeferralAllowedLocked).
 	if e.rcv.RcvNxt != e.snd.MaxSentAck {
-		e.snd.sendAck()
+		if !ackDue && e.ackDeferralAllowedLocked(deferRem) {
+			e.ackDeferred, e.ackDeferredAt = true, e.rcv.RcvNxt
+		} else {
+			// This acknowledgement also carries any deferred one.
+			e.ackDeferred = false
+			e.snd.sendAck()
+		}
 	}
 
 	e.resetKeepaliveTimer(true /* receivedData */)
 
 	return nil
+}
+
+// batchAckWindowFloorDivisor sets a deferral's window floor: an eighth of the
+// receive buffer beyond the batch (ackDeferralAllowedLocked). Like
+// maxSegmentsPerWake, a fixed property of this stack's batching, not a tunable.
+const batchAckWindowFloorDivisor = 8
+
+// batchAckCandidateLocked reports whether s, before it is handled, is data
+// whose acknowledgement may wait for the flow's next segment of its batch, and
+// where s ends: only plain in-order data (ACK or ACK|PSH) of an established
+// connection with more of the flow to come in the batch. Any other segment is
+// handled as before.
+//
+// +checklocks:e.mu
+func (e *Endpoint) batchAckCandidateLocked(s *segment) (seqnum.Value, bool) {
+	if !s.pkt.TCPBatch.Injected || s.pkt.TCPBatch.Packets == 0 {
+		return 0, false
+	}
+	if e.EndpointState() != StateEstablished || s.flags&^header.TCPFlagPsh != header.TCPFlagAck {
+		return 0, false
+	}
+	payloadSize := s.payloadSize()
+	if payloadSize == 0 || s.sequenceNumber != e.rcv.RcvNxt {
+		return 0, false
+	}
+	return s.sequenceNumber.Add(seqnum.Size(payloadSize)), true
+}
+
+// ackDeferralAllowedLocked reports whether the cumulative acknowledgement of a
+// turn's in-order data may wait for the flow's next segment of the same
+// injected batch (rem: what remains after the turn's newest in-order data).
+// The injecting call delivers every packet it counts before it returns
+// (stack.TCPBatchRemainder) and the turn handling the flow's last segment of
+// the batch acknowledges, so a deferral ends within its own batch, without a
+// timer: a batch of one flow is acknowledged once, not once per turn.
+//
+// It is refused when anything could keep that segment from ending it, or
+// waiting could cost the peer: outside the established state; with
+// out-of-order data queued (recovery wants every acknowledgement); when the
+// segment queue might not admit the rest of the batch (admission is checked
+// against the memory in use before each segment); when the window last
+// advertised would extend less than the floor (batchAckWindowFloorDivisor)
+// beyond the batch. The floor keeps the peer able to send after the batch: if
+// only the batch's acknowledgement is lost, the one for the peer's next data,
+// if it has more to send, covers it without a retransmission timeout. This
+// stack negotiates no ECN (Endpoint.SetSockOptInt): no congestion echo waits.
+// The ACK clock changes only within one delivery: the omitted acknowledgements
+// would have gone out while the same batch was processed, so the peer's window
+// opens by the whole batch at its last segment, not in steps; between batches
+// the peer is clocked as before, and the floor keeps a deferral away from a
+// closing or zero window.
+//
+// A deferred acknowledgement is only omitted or sent later, never reordered:
+// the next segment sent carries a number at least as large, and one without
+// data (a pure acknowledgement, keepalive or FIN) with the same number is
+// preceded by it (sender.sendDeferredAck). The peer gets the acknowledgements
+// it would without the deferral, minus in-order ones superseded by a larger
+// number or by data with the same number, some later and with the window then
+// current; duplicate acknowledgement runs and SACK blocks are unchanged.
+// Timestamps follow RFC 7323 for delayed acknowledgements: TS.Recent is only
+// taken from segments at or below the last acknowledgement sent, so the one
+// ending a deferral echoes the earliest segment it acknowledges.
+//
+// +checklocks:e.mu
+func (e *Endpoint) ackDeferralAllowedLocked(rem stack.TCPBatchRemainder) bool {
+	if !rem.Injected || rem.Packets == 0 {
+		return false
+	}
+	if e.EndpointState() != StateEstablished || e.rcv.pendingRcvdSegments.Len() != 0 {
+		return false
+	}
+	rcvBufSize := int64(e.ops.GetReceiveBufferSize())
+	// Each remaining segment's memory is at most its bytes plus one segment
+	// overhead per packet (GRO only merges packets).
+	remainder := int64(rem.Bytes) + int64(rem.Packets)*int64(SegOverheadSize)
+	if int64(e.receiveMemUsed())+remainder > rcvBufSize {
+		return false
+	}
+	if int64(e.rcv.currentWindow())-int64(rem.Bytes) < rcvBufSize/batchAckWindowFloorDivisor {
+		return false
+	}
+	return true
 }
 
 // +checklocks:e.mu

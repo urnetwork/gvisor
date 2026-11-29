@@ -537,6 +537,18 @@ type Endpoint struct {
 
 	snd *sender `state:"wait"`
 
+	// ackDeferred: a processor turn left the acknowledgement of in-order data,
+	// numbered ackDeferredAt, to a later segment of its injected batch
+	// (handleSegmentsLocked). Every segment sent through the sender
+	// (sendEmptySegment, sendSegmentFromPacketBuffer) clears it; the handshake
+	// sends directly before any deferral exists, and resetConnectionLocked's
+	// direct reset ends the connection.
+	//
+	// +checklocks:mu
+	ackDeferred bool `state:"nosave"`
+	// +checklocks:mu
+	ackDeferredAt seqnum.Value `state:"nosave"`
+
 	// The goroutine drain completion notification channel.
 	drainDone chan struct{} `state:"nosave"`
 

@@ -166,6 +166,10 @@ type PacketBuffer struct {
 	// safely skipped.
 	RXChecksumValidated bool
 
+	// TCPBatch is the rest of a synchronous batch injection after this inbound
+	// TCP packet (TCPBatchRemainder): a hint for the injecting call, not saved.
+	TCPBatch TCPBatchRemainder `state:"nosave"`
+
 	// NetworkPacketInfo holds an incoming packet's network-layer information.
 	NetworkPacketInfo NetworkPacketInfo
 
@@ -177,6 +181,27 @@ type PacketBuffer struct {
 	// onRelease is a function to be run when the packet buffer is no longer
 	// referenced (released back to the pool).
 	onRelease func() `state:"nosave"`
+}
+
+// TCPBatchRemainder is set by a link endpoint that injects a batch of inbound
+// packets in one synchronous call, knowing the batch before its first packet.
+// Like RXChecksumValidated it is the injecting link's knowledge; the packet is
+// its only carrier across GRO (which keeps the remainder of the last packet it
+// merges) and the network layer to the TCP segment.
+//
+// Injected marks a packet of such a batch. Packets and Bytes count the packets
+// of the same flow, and their total length, that the call still delivers after
+// this one (zero for the flow's last). The injector counts only packets the
+// stack accepts as TCP segments of the flow, so a nonzero remainder promises
+// another segment of the flow before the call returns, unless the endpoint
+// refuses it for memory (which TCP bounds before relying on it) or is torn
+// down. TCP uses it only to let the cumulative acknowledgement of in-order data
+// wait for the flow's last segment of the batch
+// (tcp.Endpoint.handleSegmentsLocked); a zero value is an ordinary packet.
+type TCPBatchRemainder struct {
+	Injected bool
+	Packets  uint32
+	Bytes    uint32
 }
 
 // NewPacketBuffer creates a new PacketBuffer with opts.
@@ -403,6 +428,7 @@ func (pk *PacketBuffer) Clone() *PacketBuffer {
 	newPk.NICID = pk.NICID
 	newPk.InputNICID = pk.InputNICID
 	newPk.RXChecksumValidated = pk.RXChecksumValidated
+	newPk.TCPBatch = pk.TCPBatch
 	newPk.NetworkPacketInfo = pk.NetworkPacketInfo
 	newPk.tuple = pk.tuple
 	newPk.InitRefs()
@@ -639,18 +665,20 @@ func (d PacketData) ReadTo(dst io.Writer, peek bool) (int, error) {
 		done int
 	)
 	offset := d.pk.dataOffset()
-	d.pk.buf.SubApply(offset, int(d.pk.buf.Size())-offset, func(v *buffer.View) {
+	// The packet holds its views for the call and dst copies their bytes (an
+	// io.Writer must not retain them): no view is cloned.
+	d.pk.buf.SubApplyBytes(offset, int(d.pk.buf.Size())-offset, func(b []byte) {
 		if err != nil {
 			return
 		}
 		var n int
-		n, err = dst.Write(v.AsSlice())
+		n, err = dst.Write(b)
 		done += n
 		if err != nil {
 			return
 		}
-		if n != v.Size() {
-			panic(fmt.Sprintf("io.Writer.Write succeeded with incomplete write: %d != %d", n, v.Size()))
+		if n != len(b) {
+			panic(fmt.Sprintf("io.Writer.Write succeeded with incomplete write: %d != %d", n, len(b)))
 		}
 	})
 	if !peek {
@@ -726,6 +754,13 @@ func (d PacketData) Merge(oth PacketData) {
 func (d PacketData) TrimFront(count int) {
 	if count > d.Size() {
 		count = d.Size()
+	}
+	if d.pk.dataOffset() == 0 {
+		// The payload is the whole buffer (no header reserved or consumed, as
+		// for a packet GRO merges): trim in place, without the general path's
+		// clone that keeps headers in front.
+		d.pk.buf.TrimFront(int64(count))
+		return
 	}
 	buf := d.pk.Data().ToBuffer()
 	buf.TrimFront(int64(count))

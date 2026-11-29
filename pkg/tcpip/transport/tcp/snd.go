@@ -1869,6 +1869,11 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
 // flags and sequence number.
 // +checklocks:s.ep.mu
 func (s *sender) sendSegmentFromPacketBuffer(pkt *stack.PacketBuffer, flags header.TCPFlags, seq seqnum.Value) tcpip.Error {
+	if pkt.Data().Size() == 0 {
+		// A FIN without data repeats the acknowledgement number like a pure
+		// acknowledgement; data carries the deferred one itself.
+		s.sendDeferredAck()
+	}
 	s.LastSendTime = s.ep.stack.Clock().NowMonotonic()
 	if seq == s.RTTMeasureSeqNum {
 		s.RTTMeasureTime = s.LastSendTime
@@ -1878,6 +1883,7 @@ func (s *sender) sendSegmentFromPacketBuffer(pkt *stack.PacketBuffer, flags head
 
 	// Remember the max sent ack.
 	s.MaxSentAck = rcvNxt
+	s.ep.ackDeferred = false
 
 	// We need to clone the packet because sendRaw takes ownership of pkt,
 	// and pkt could be reprocessed later on (i.e retrasmission).
@@ -1887,9 +1893,35 @@ func (s *sender) sendSegmentFromPacketBuffer(pkt *stack.PacketBuffer, flags head
 	return s.ep.sendRaw(pkt, flags, seq, rcvNxt, rcvWnd)
 }
 
+// sendDeferredAck sends the acknowledgement a processor turn deferred
+// (Endpoint.handleSegmentsLocked) if nothing arrived in order since: the
+// segment without data the caller sends next carries the same number, and
+// without the deferral the peer would have received this one first and
+// counted the next as a duplicate. A superseded one is not sent; the next
+// segment acknowledges more.
+//
+// +checklocks:s.ep.mu
+func (s *sender) sendDeferredAck() {
+	if s.ep.ackDeferred && s.ep.rcv.RcvNxt == s.ep.ackDeferredAt {
+		s.sendEmptySegmentNow(header.TCPFlagAck, s.SndNxt)
+	}
+}
+
 // sendEmptySegment sends a new empty segment, flags and sequence number.
+// An acknowledgement still deferred with the same number goes first
+// (sendDeferredAck); a reset ends the connection and is sent alone.
+//
 // +checklocks:s.ep.mu
 func (s *sender) sendEmptySegment(flags header.TCPFlags, seq seqnum.Value) tcpip.Error {
+	if flags&header.TCPFlagRst == 0 {
+		s.sendDeferredAck()
+	}
+	return s.sendEmptySegmentNow(flags, seq)
+}
+
+// sendEmptySegmentNow is sendEmptySegment without sendDeferredAck.
+// +checklocks:s.ep.mu
+func (s *sender) sendEmptySegmentNow(flags header.TCPFlags, seq seqnum.Value) tcpip.Error {
 	s.LastSendTime = s.ep.stack.Clock().NowMonotonic()
 	if seq == s.RTTMeasureSeqNum {
 		s.RTTMeasureTime = s.LastSendTime
@@ -1899,6 +1931,7 @@ func (s *sender) sendEmptySegment(flags header.TCPFlags, seq seqnum.Value) tcpip
 
 	// Remember the max sent ack.
 	s.MaxSentAck = rcvNxt
+	s.ep.ackDeferred = false
 
 	return s.ep.sendEmptyRaw(flags, seq, rcvNxt, rcvWnd)
 }

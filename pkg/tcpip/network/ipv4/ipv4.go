@@ -956,8 +956,12 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 		stats.MalformedPacketsReceived.Increment()
 		return
 	}
-	h := header.IPv4(hView.AsSlice())
-	defer hView.Release()
+	// The packet keeps its header readable for this call; holding the parsed
+	// view, a second reference to its chunk, would make each header read
+	// through the packet below (HandleLocal, the refresh after prerouting) copy
+	// the whole chunk.
+	hView.Release()
+	h := header.IPv4(pkt.NetworkHeader().Slice())
 
 	if !e.nic.IsLoopback() {
 		if !e.protocol.allowExternalLoopbackTraffic.Load() {

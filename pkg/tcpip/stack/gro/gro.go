@@ -220,6 +220,8 @@ func (gb *groBucket) found(gd *GRO, groPkt *groPacket, flushGROPkt bool, pkt *st
 		updateIPHdr(groPkt.ipHdr, tcpPayloadSize)
 		// Add flags from the packet to the GRO packet.
 		groPkt.tcpHdr.SetFlags(uint8(groPkt.tcpHdr.Flags() | (flags & (header.TCPFlagFin | header.TCPFlagPsh))))
+		// The coalesced packet ends where pkt ends: its batch remainder is pkt's.
+		groPkt.pkt.TCPBatch = pkt.TCPBatch
 
 		pkt = nil
 	}

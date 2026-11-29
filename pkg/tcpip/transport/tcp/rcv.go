@@ -482,6 +482,11 @@ func (r *receiver) handleRcvdSegment(s *segment) (drop bool, err tcpip.Error) {
 	// Defer segment processing if it can't be consumed now.
 	if !r.consumeSegment(s, segSeq, segLen) {
 		if segLen > 0 || s.flags.Contains(header.TCPFlagFin) {
+			// Out-of-order data is acknowledged at once below; an
+			// acknowledgement still deferred with the same number goes first,
+			// before the SACK information changes, as without the deferral.
+			r.ep.snd.sendDeferredAck()
+
 			// We only store the segment if it's within our buffer
 			// size limit.
 			//

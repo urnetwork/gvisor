@@ -93,6 +93,25 @@ func newChunk(size int) *chunk {
 	return c
 }
 
+// newChunkWithData is newChunk(len(data)) with a copy of data at its start, but
+// clears only a pooled chunk's part beyond data: an inbound packet copied into a
+// 2 KiB chunk would otherwise clear it all, then overwrite most of it.
+func newChunkWithData(data []byte) *chunk {
+	var c *chunk
+	if len(data) > MaxChunkSize {
+		c = &chunk{
+			data: make([]byte, len(data)),
+		}
+	} else {
+		pool := getChunkPool(len(data))
+		c = pool.Get().(*chunk)
+		clear(c.data[len(data):])
+	}
+	copy(c.data, data)
+	c.InitRefs()
+	return c
+}
+
 func (c *chunk) destroy() {
 	if len(c.data) > MaxChunkSize {
 		c.data = nil

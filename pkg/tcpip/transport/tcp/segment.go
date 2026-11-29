@@ -134,7 +134,11 @@ func newIncomingSegment(id stack.TransportEndpointID, clock tcpip.Clock, pkt *st
 	s.window = seqnum.Size(hdr.WindowSize())
 	s.rcvdTime = clock.NowMonotonic()
 	s.dataMemSize = pkt.MemSize()
-	s.pkt = pkt.Clone()
+	// Keep the delivered packet, not a copy of its metadata and views (one per
+	// packet GRO coalesced): every path delivering here (link endpoint or GRO,
+	// NIC, network layer, demuxer) releases its own reference once the delivery
+	// returns, so the segment is its only user.
+	s.pkt = pkt.IncRef()
 	s.csumValid = csumValid
 
 	if !s.pkt.RXChecksumValidated {

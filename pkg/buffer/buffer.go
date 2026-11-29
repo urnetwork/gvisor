@@ -461,6 +461,25 @@ func (b *Buffer) SubApply(offset, length int, fn func(*View)) {
 	}
 }
 
+// SubApplyBytes is SubApply without clones: fn gets, in order, a slice of each
+// view's own storage in the range (any part outside b ignored), valid only
+// during the call; fn must neither modify nor retain it, and b must not change.
+func (b *Buffer) SubApplyBytes(offset, length int, fn func([]byte)) {
+	for v := b.data.Front(); length > 0 && v != nil; v = v.Next() {
+		if offset >= v.Size() {
+			offset -= v.Size()
+			continue
+		}
+		data := v.AsSlice()[offset:]
+		offset = 0
+		if length < len(data) {
+			data = data[:length]
+		}
+		fn(data)
+		length -= len(data)
+	}
+}
+
 // Checksum calculates a checksum over the buffer's payload starting at offset.
 func (b *Buffer) Checksum(offset int) uint16 {
 	if offset >= int(b.size) {
