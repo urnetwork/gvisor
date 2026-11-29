@@ -527,7 +527,13 @@ func (s *sender) resendSegment() {
 		// to the highest sequence number in the retransmitted segment.
 		s.FastRecovery.HighRxt = seg.sequenceNumber.Add(seqnum.Size(seg.payloadSize())) - 1
 		s.FastRecovery.RescueRxt = seg.sequenceNumber.Add(seqnum.Size(seg.payloadSize())) - 1
-		s.sendSegment(seg)
+		err := s.sendSegment(seg)
+		// A timeout can rewind the normal write cursor behind data already
+		// transmitted. If fast recovery repairs that very segment, the
+		// ordinary send pass must resume after it.
+		if err == nil && s.writeNext == seg {
+			s.updateWriteNext(seg.Next())
+		}
 		s.ep.stack.Stats().TCP.FastRetransmit.Increment()
 		s.ep.stats.SendErrors.FastRetransmit.Increment()
 
@@ -1121,6 +1127,16 @@ func (s *sender) sendData() {
 	}
 
 	var dataSent bool
+	pacer := s.ep.newDataPacer
+	pacing := pacer != nil && pacer.drainingAckBurst && !s.inRecovery()
+	var interval time.Duration
+	var now tcpip.MonotonicTime
+	if pacing {
+		s.rtt.Lock()
+		interval = s.rtt.SRTT / time.Duration(s.SndCwnd)
+		s.rtt.Unlock()
+		now = s.ep.stack.Clock().NowMonotonic()
+	}
 	for seg := s.writeNext; seg != nil && s.Outstanding < s.SndCwnd; seg = seg.Next() {
 		// NOTE(gvisor.dev/issue/11632): Use uint64 to avoid overflow.
 		cwndLimit := uint64(s.SndCwnd-s.Outstanding) * uint64(s.MaxPayloadSize)
@@ -1133,14 +1149,26 @@ func (s *sender) sendData() {
 			s.updateWriteNext(seg.Next())
 			continue
 		}
+		if pacing && now.Before(pacer.nextSend) && !s.isAssignedSequenceNumber(seg) && seg.payloadSize() != 0 {
+			pacer.timer.enable(pacer.nextSend.Sub(now))
+			break
+		}
 		if sent := s.maybeSendSegment(seg, limit, end); !sent {
 			break
 		}
 		dataSent = true
+		if pacing {
+			count := s.pCount(seg, s.MaxPayloadSize)
+			pacer.nextSend = now.Add(interval * time.Duration(count))
+		}
 		s.Outstanding += s.pCount(seg, s.MaxPayloadSize)
 		s.updateWriteNext(seg.Next())
 	}
 
+	if pacing && s.writeNext == nil {
+		pacer.drainingAckBurst = false
+		pacer.timer.disable()
+	}
 	s.postXmit(dataSent, true /* shouldScheduleProbe */)
 }
 
@@ -1560,6 +1588,17 @@ func (s *sender) inRecovery() bool {
 // +checklocks:s.ep.mu
 // +checklocksexclude:s.rtt.rttMutex
 func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+	pacer := s.ep.newDataPacer
+	if pacer != nil && !pacer.drainingAckBurst && !s.inRecovery() &&
+		s.Outstanding >= s.SndCwnd && s.writeNext != nil &&
+		!s.isAssignedSequenceNumber(s.writeNext) && s.writeNext.payloadSize() != 0 &&
+		(rcvdSeg.ackNumber-1).InRange(s.SndUna, s.SndNxt) {
+		// Space a burst released by congestion-window credit. Writes on an
+		// application-limited connection still send without this timer.
+		pacer.drainingAckBurst = true
+		pacer.nextSend = tcpip.MonotonicTime{}
+	}
+
 	bestRTT := unknownRTT
 
 	// Check if we can extract an RTT measurement from this ack. Measure against
@@ -1783,6 +1822,9 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		// RFC 6298 Rule 5.3
 		if s.SndUna == s.SndNxt {
 			s.Outstanding = 0
+			if cubic, ok := s.cc.(*cubicState); ok {
+				cubic.appIdleSince = s.ep.stack.Clock().NowMonotonic()
+			}
 			// Reset firstRetransmittedSegXmitTime to the zero value.
 			s.firstRetransmittedSegXmitTime = tcpip.MonotonicTime{}
 			s.resendTimer.disable()
@@ -1847,6 +1889,20 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
 	}
 
 	err := s.sendSegmentFromPacketBuffer(seg.pkt, seg.flags, seg.sequenceNumber)
+	if err == nil && seg.payloadSize() != 0 {
+		if cubic, ok := s.cc.(*cubicState); ok {
+			cubic.resumeAfterAppIdle(seg.xmitTime)
+		}
+	}
+
+	// Give the repaired left edge a full RTO to return an ACK. The timer
+	// inherited from tail-loss probing can otherwise expire while this
+	// retransmission is still in flight.
+	if err == nil && seg.payloadSize() != 0 && seg.sequenceNumber == s.SndUna &&
+		seg.xmitCount > 1 && s.FastRecovery.Active && s.ep.SACKPermitted &&
+		s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
+		s.resendTimer.enable(s.RTO)
+	}
 
 	// Every time a packet containing data is sent (including a
 	// retransmission), if SACK is enabled and we are retransmitting data
@@ -1890,11 +1946,6 @@ func (s *sender) sendSegmentFromPacketBuffer(pkt *stack.PacketBuffer, flags head
 // sendEmptySegment sends a new empty segment, flags and sequence number.
 // +checklocks:s.ep.mu
 func (s *sender) sendEmptySegment(flags header.TCPFlags, seq seqnum.Value) tcpip.Error {
-	s.LastSendTime = s.ep.stack.Clock().NowMonotonic()
-	if seq == s.RTTMeasureSeqNum {
-		s.RTTMeasureTime = s.LastSendTime
-	}
-
 	rcvNxt, rcvWnd := s.ep.rcv.getSendParams()
 
 	// Remember the max sent ack.
@@ -1943,5 +1994,19 @@ func (s *sender) corkTimerExpired() tcpip.Error {
 	seg.flags = header.TCPFlagAck | header.TCPFlagPsh
 	// Drain all the segments.
 	s.sendData()
+	return nil
+}
+
+type newDataPacer struct {
+	drainingAckBurst bool
+	timer            timer
+	nextSend         tcpip.MonotonicTime
+}
+
+// +checklocks:s.ep.mu
+func (s *sender) newDataPacingTimerExpired() tcpip.Error {
+	if s.ep.newDataPacer.timer.checkExpiration() {
+		s.sendData()
+	}
 	return nil
 }

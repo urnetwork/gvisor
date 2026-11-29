@@ -70,6 +70,10 @@ type rackControl struct {
 	// lossEpoch identifies transmissions made after the latest congestion
 	// response. It is independent of sequence space and timestamp precision.
 	lossEpoch uint32
+
+	// Time between the two copies of the tail ending at tlpHighRxt.
+	// Rounded up, so reconstruction cannot move the first send later.
+	tlpOriginalAgeMicros uint32 `state:"nosave"`
 }
 
 // init initializes RACK specific fields.
@@ -139,7 +143,9 @@ func (rc *rackControl) update(seg *segment, ackSeg *segment) {
 	// time would inflate the RTT by that internal delay, corrupting RACK.RTT,
 	// RACK.minRTT and the reorder window, and causing spurious loss detection.
 	// detectLoss already uses ackSeg.rcvdTime; this keeps update consistent.
-	rtt := ackSeg.rcvdTime.Sub(seg.xmitTime)
+	xmitTime := seg.xmitTime
+	rtt := ackSeg.rcvdTime.Sub(xmitTime)
+	originalTailBound := false
 
 	// If the ACK is for a retransmitted packet, do not update if it is a
 	// spurious inference which is determined by below checks:
@@ -151,8 +157,15 @@ func (rc *rackControl) update(seg *segment, ackSeg *segment) {
 	// step 2
 	if seg.xmitCount > 1 {
 		if ackSeg.parsedOptions.TS && ackSeg.parsedOptions.TSEcr != 0 {
-			if ackSeg.parsedOptions.TSEcr < rc.snd.ep.tsVal(seg.xmitTime) {
-				return
+			if ackSeg.parsedOptions.TSEcr < rc.snd.ep.tsVal(xmitTime) {
+				if !rc.sackCoversOriginalTailProbe(seg, ackSeg) {
+					return
+				}
+				// The SACK proves delivery of one copy. The original send
+				// provides the conservative time bound for either copy.
+				xmitTime = xmitTime.Add(-time.Duration(rc.tlpOriginalAgeMicros) * time.Microsecond)
+				rtt = ackSeg.rcvdTime.Sub(xmitTime)
+				originalTailBound = true
 			}
 		}
 		if rtt < rc.minRTT {
@@ -160,6 +173,11 @@ func (rc *rackControl) update(seg *segment, ackSeg *segment) {
 		}
 	}
 
+	endSeq := seg.sequenceNumber.Add(seqnum.Size(seg.payloadSize()))
+	advances := rc.XmitTime.Before(xmitTime) || (xmitTime == rc.XmitTime && rc.EndSequence.LessThan(endSeq))
+	if originalTailBound && !advances {
+		return
+	}
 	rc.RTT = rtt
 
 	// The sender can either track a simple global minimum of all RTT
@@ -173,11 +191,28 @@ func (rc *rackControl) update(seg *segment, ackSeg *segment) {
 	// Update rc.xmitTime and rc.endSequence to the transmit time and
 	// ending sequence number of the packet which has been acknowledged
 	// most recently.
-	endSeq := seg.sequenceNumber.Add(seqnum.Size(seg.payloadSize()))
-	if rc.XmitTime.Before(seg.xmitTime) || (seg.xmitTime == rc.XmitTime && rc.EndSequence.LessThan(endSeq)) {
-		rc.XmitTime = seg.xmitTime
+	if advances {
+		rc.XmitTime = xmitTime
 		rc.EndSequence = endSeq
 	}
+}
+
+// sackCoversOriginalTailProbe identifies the whole once-retransmitted tail.
+// +checklocks:rc.snd.ep.mu
+func (rc *rackControl) sackCoversOriginalTailProbe(seg, ackSeg *segment) bool {
+	if !rc.tlpRxtOut || seg.xmitCount != 2 || rc.minRTT <= 0 || rc.tlpOriginalAgeMicros == 0 {
+		return false
+	}
+	endSeq := seg.sequenceNumber.Add(seqnum.Size(seg.payloadSize()))
+	if endSeq != rc.tlpHighRxt || seg.sequenceNumber.LessThan(ackSeg.ackNumber) {
+		return false
+	}
+	for _, block := range ackSeg.parsedOptions.SACKBlocks {
+		if block.Start.LessThanEq(seg.sequenceNumber) && endSeq.LessThanEq(block.End) {
+			return true
+		}
+	}
+	return false
 }
 
 // detectReorder detects if packet reordering has been observed.
@@ -289,10 +324,16 @@ func (s *sender) probeTimerExpired() tcpip.Error {
 		}
 
 		if highestSeqXmit != nil {
+			originalXmitTime := highestSeqXmit.xmitTime
 			dataSent = s.maybeSendSegment(highestSeqXmit, int(s.ep.scoreboard.SMSS()), s.SndUna.Add(s.SndWnd))
 			if dataSent {
 				s.rc.tlpRxtOut = true
 				s.rc.tlpHighRxt = s.SndNxt
+				s.rc.tlpOriginalAgeMicros = 0
+				age := highestSeqXmit.xmitTime.Sub(originalXmitTime)
+				if 0 < age && age <= time.Duration(^uint32(0))*time.Microsecond {
+					s.rc.tlpOriginalAgeMicros = uint32((age + time.Microsecond - 1) / time.Microsecond)
+				}
 			}
 		}
 	}
