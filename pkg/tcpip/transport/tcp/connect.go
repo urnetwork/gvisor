@@ -703,7 +703,10 @@ func (h *handshake) transitionToStateEstablishedLocked(s *segment) {
 		rtt = rcvd.Sub(h.startTime)
 	}
 
-	if rtt > 0 {
+	// Data can complete a passive handshake after the final ACK was lost.
+	// Its echo may still identify the SYN-ACK, but the elapsed time then
+	// includes the peer's data recovery. Wait for an established RTT sample.
+	if rtt > 0 && (h.active || s.payloadSize() == 0) {
 		h.ep.snd.updateRTO(rtt)
 	}
 

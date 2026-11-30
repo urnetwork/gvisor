@@ -352,6 +352,9 @@ func (sq *sndQueueInfo) CloneState(other *TCPSndBufState) {
 // +checklocksalias:h.ep.mu=mu
 // +stateify savable
 type Endpoint struct {
+	// Enabled on framed carrier sockets. Recovery retains its own timers.
+	newDataPacer *newDataPacer `state:"nosave"`
+
 	TCPEndpointStateInner
 	stack.TransportEndpointInfo
 	tcpip.DefaultSocketOptionsHandler
@@ -1212,6 +1215,9 @@ func (e *Endpoint) cleanupLocked() {
 		e.snd.probeTimer.cleanup()
 		e.snd.reorderTimer.cleanup()
 		e.snd.corkTimer.cleanup()
+		if pacer := e.newDataPacer; pacer != nil {
+			pacer.timer.cleanup()
+		}
 	}
 
 	if e.finWait2Timer != nil {
@@ -2048,6 +2054,16 @@ func (e *Endpoint) SetSockOpt(opt tcpip.SettableSocketOption) tcpip.Error {
 		e.resetKeepaliveTimer(true /* receivedData */)
 		e.UnlockUser()
 
+	case *tcpip.TCPMaxRTOOption:
+		e.LockUser()
+		defer e.UnlockUser()
+		if e.snd == nil {
+			return &tcpip.ErrNotConnected{}
+		}
+		if time.Duration(*v) < e.snd.minRTO {
+			return &tcpip.ErrInvalidOptionValue{}
+		}
+		e.snd.maxRTO = time.Duration(*v)
 	case *tcpip.TCPUserTimeoutOption:
 		e.LockUser()
 		e.userTimeout = time.Duration(*v)
@@ -2274,6 +2290,13 @@ func (e *Endpoint) GetSockOpt(opt tcpip.GettableSocketOption) tcpip.Error {
 		*o = tcpip.KeepaliveIntervalOption(e.keepalive.interval)
 		e.keepalive.Unlock()
 
+	case *tcpip.TCPMaxRTOOption:
+		e.LockUser()
+		defer e.UnlockUser()
+		if e.snd == nil {
+			return &tcpip.ErrNotConnected{}
+		}
+		*o = tcpip.TCPMaxRTOOption(e.snd.maxRTO)
 	case *tcpip.TCPUserTimeoutOption:
 		e.LockUser()
 		*o = tcpip.TCPUserTimeoutOption(e.userTimeout)
@@ -3489,4 +3512,15 @@ func (e *Endpoint) getExperimentOptionValue(route *stack.Route) uint16 {
 		return e.ops.GetExperimentOptionValue()
 	}
 	return 0
+}
+
+// EnableCarrierPacing spaces new writes using the measured RTT and window.
+func (e *Endpoint) EnableCarrierPacing() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.snd != nil && e.newDataPacer == nil && !e.EndpointState().closed() {
+		pacer := &newDataPacer{}
+		pacer.timer.init(e.stack.Clock(), timerHandler(e, e.snd.newDataPacingTimerExpired))
+		e.newDataPacer = pacer
+	}
 }

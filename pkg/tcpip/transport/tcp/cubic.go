@@ -63,6 +63,9 @@ type cubicState struct {
 	// RTO.
 	numCongestionEvents int
 
+	// appIdleSince marks when the last outstanding byte was acknowledged.
+	appIdleSince tcpip.MonotonicTime
+
 	s *sender
 }
 
@@ -224,6 +227,21 @@ func (c *cubicState) Update(packetsAcked int, rtt time.Duration, ackTime tcpip.M
 		srtt := c.s.rtt.TCPRTTState.SRTT
 		c.s.rtt.Unlock()
 		c.s.SndCwnd = c.getCwnd(packetsAcked, c.s.SndCwnd, srtt)
+	}
+}
+
+// resumeAfterAppIdle excludes time without outstanding data from CUBIC's
+// congestion-avoidance epoch (RFC 9438, sections 4.2 and 5.8).
+func (c *cubicState) resumeAfterAppIdle(now tcpip.MonotonicTime) {
+	if c.appIdleSince != (tcpip.MonotonicTime{}) {
+		idleSince := c.appIdleSince
+		if idleSince.Before(c.T) {
+			idleSince = c.T
+		}
+		if idleSince.Before(now) {
+			c.T = c.T.Add(now.Sub(idleSince))
+		}
+		c.appIdleSince = tcpip.MonotonicTime{}
 	}
 }
 
