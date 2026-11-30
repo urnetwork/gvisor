@@ -123,6 +123,7 @@ func (c *cubicState) StateFields() []string {
 		"TCPCubicState",
 		"numCongestionEvents",
 		"s",
+		"appIdleSince",
 	}
 }
 
@@ -134,6 +135,7 @@ func (c *cubicState) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(0, &c.TCPCubicState)
 	stateSinkObject.Save(1, &c.numCongestionEvents)
 	stateSinkObject.Save(2, &c.s)
+	stateSinkObject.Save(3, &c.appIdleSince)
 }
 
 func (c *cubicState) afterLoad(context.Context) {}
@@ -143,6 +145,7 @@ func (c *cubicState) StateLoad(ctx context.Context, stateSourceObject state.Sour
 	stateSourceObject.Load(0, &c.TCPCubicState)
 	stateSourceObject.Load(1, &c.numCongestionEvents)
 	stateSourceObject.Load(2, &c.s)
+	stateSourceObject.Load(3, &c.appIdleSince)
 }
 
 func (q *epQueue) StateTypeName() string {

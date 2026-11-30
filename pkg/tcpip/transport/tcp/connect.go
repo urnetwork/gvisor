@@ -422,6 +422,14 @@ func (h *handshake) synRcvdState(s *segment) tcpip.Error {
 		h.iss = iss
 	}
 
+	// A retried peer SYN falls behind the receive window. Use its newer
+	// timestamp in the next SYN-ACK so the peer can sample the retry's RTT.
+	if !h.active && s.flags == header.TCPFlagSyn && s.sequenceNumber == h.ackNum-1 &&
+		s.payloadSize() == 0 && h.sendSYNOpts.TS && s.parsedOptions.TS &&
+		seqnum.Value(h.sendSYNOpts.TSEcr).LessThan(seqnum.Value(s.parsedOptions.TSVal)) {
+		h.sendSYNOpts.TSEcr = s.parsedOptions.TSVal
+	}
+
 	// RFC 793, Section 3.9, page 69, states that in the SYN-RCVD state, a
 	// sequence number outside of the window causes an ACK with the proper seq
 	// number and "After sending the acknowledgment, drop the unacceptable
@@ -641,6 +649,12 @@ func (h *handshake) retransmitHandlerLocked() tcpip.Error {
 	// the connection with another ACK or data (as ACKs are never
 	// retransmitted on their own).
 	if h.active || !h.acked || h.deferAccept != 0 && e.stack.Clock().NowMonotonic().Sub(h.startTime) > h.deferAccept {
+		synOpts := h.sendSYNOpts
+		if synOpts.TS {
+			// Each transmission needs its own timestamp so an echoed retry does
+			// not include the retransmission wait in the RTT sample.
+			synOpts.TSVal = e.tsValNow()
+		}
 		e.sendSynTCP(e.route, tcpFields{
 			id:        e.TransportEndpointInfo.ID,
 			ttl:       calculateTTL(e.route, e.ipv4TTL, e.ipv6HopLimit),
@@ -651,7 +665,7 @@ func (h *handshake) retransmitHandlerLocked() tcpip.Error {
 			rcvWnd:    h.rcvWnd,
 			df:        h.ep.pmtud == tcpip.PMTUDiscoveryWant || h.ep.pmtud == tcpip.PMTUDiscoveryDo || h.ep.pmtud == tcpip.PMTUDiscoveryProbe,
 			expOptVal: e.getExperimentOptionValue(e.route),
-		}, h.sendSYNOpts)
+		}, synOpts)
 		// If we have ever retransmitted the SYN-ACK or
 		// SYN segment, we should only measure RTT if
 		// TS option is present.
@@ -689,7 +703,10 @@ func (h *handshake) transitionToStateEstablishedLocked(s *segment) {
 		rtt = rcvd.Sub(h.startTime)
 	}
 
-	if rtt > 0 {
+	// Data can complete a passive handshake after the final ACK was lost.
+	// Its echo may still identify the SYN-ACK, but the elapsed time then
+	// includes the peer's data recovery. Wait for an established RTT sample.
+	if rtt > 0 && (h.active || s.payloadSize() == 0) {
 		h.ep.snd.updateRTO(rtt)
 	}
 
