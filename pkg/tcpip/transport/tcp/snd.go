@@ -2005,8 +2005,13 @@ type newDataPacer struct {
 
 // +checklocks:s.ep.mu
 func (s *sender) newDataPacingTimerExpired() tcpip.Error {
-	if s.ep.newDataPacer.timer.checkExpiration() {
-		s.sendData()
+	// Check if the timer actually expired or if it's a spurious wake due
+	// to a previously orphaned runtime timer.
+	pacer := s.ep.newDataPacer
+	if pacer == nil || pacer.timer.isUninitialized() || !pacer.timer.checkExpiration() {
+		return nil
 	}
+
+	s.sendData()
 	return nil
 }

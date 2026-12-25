@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
 )
@@ -81,5 +82,58 @@ func TestCarrierPacingLeavesApplicationLimitedWritesImmediate(t *testing.T) {
 	ctx.expectPacket(t, start, payload)
 	ctx.write(payload)
 	ctx.expectPacket(t, start.Add(seqnum.Size(len(payload))), payload)
+	ctx.expectNoPacket(t)
+}
+
+// The pacing timer fires while the connection is being closed under the endpoint
+// lock, so closing comes too late to stop it. Its handler runs once the lock is
+// free, on a connection that is gone.
+func TestCarrierPacingTimerFiresAsTheConnectionCloses(t *testing.T) {
+	ctx := newPTOTestContext(t)
+	ctx.ep.ops.SetDelayOption(false)
+	ctx.ep.EnableCarrierPacing()
+	ctx.ep.mu.Lock()
+	defer ctx.ep.mu.Unlock()
+
+	start := ctx.ep.snd.SndNxt
+	payload := bytes.Repeat([]byte{0x43}, ptoTestPayloadSize)
+	for i := range 14 {
+		ctx.write(payload)
+		if i < 10 {
+			ctx.expectPacket(t, start.Add(seqnum.Size(i*len(payload))), payload)
+		}
+	}
+	ctx.expectNoPacket(t)
+
+	pacer := ctx.ep.newDataPacer
+	fired := make(chan struct{})
+	expired := pacer.timer.callback
+	pacer.timer.callback = func() {
+		close(fired)
+		expired()
+	}
+	ctx.advance(100 * time.Millisecond)
+	ctx.receive(t, start.Add(seqnum.Size(len(payload))), 65535, nil)
+	if !pacer.timer.enabled() {
+		t.Fatal("premise: no write waits for the pacing timer")
+	}
+	for packet := ctx.link.Read(); packet != nil; packet = ctx.link.Read() {
+		packet.DecRef()
+	}
+
+	wait := pacer.timer.target.Sub(ctx.clock.NowMonotonic())
+	advanced := make(chan struct{})
+	go func() {
+		defer close(advanced)
+		ctx.clock.Advance(wait)
+	}()
+	<-fired
+	ctx.ep.resetConnectionLocked(&tcpip.ErrConnectionReset{})
+	if !pacer.timer.isUninitialized() {
+		t.Fatal("premise: closing did not clean up the pacing timer")
+	}
+	ctx.ep.mu.Unlock()
+	<-advanced
+	ctx.ep.mu.Lock()
 	ctx.expectNoPacket(t)
 }
