@@ -312,6 +312,11 @@ func (c *cubicState) HandleLossDetected() {
 func (c *cubicState) HandleRTOExpired() {
 	// See: https://tools.ietf.org/html/rfc8312#section-4.6
 	c.T = c.s.ep.stack.Clock().NowMonotonic()
+	if c.s.SndCwnd == 1 {
+		// No new data was acknowledged since the last timeout. The threshold
+		// holds (RFC 5681 section 3.1).
+		return
+	}
 	c.numCongestionEvents = 0
 	c.WLastMax = c.WMax
 	c.WMax = float64(c.s.SndCwnd)
