@@ -111,10 +111,8 @@ func (rc *rackControl) handleLoss(numLost int, currentEpochLost bool) bool {
 	}
 	snd := rc.snd
 	if !snd.FastRecovery.Active {
-		if rc.repeatsLostFlight() {
-			return false
-		}
-		snd.respondToLoss()
+		snd.cc.HandleLossDetected()
+		snd.enterRecovery()
 		return true
 	}
 	if currentEpochLost {
@@ -130,25 +128,6 @@ func (rc *rackControl) handleLoss(numLost int, currentEpochLost bool) bool {
 		rc.advanceLossEpoch()
 	}
 	return false
-}
-
-// repeatsLostFlight returns whether sendData is about to send again all that
-// counts as lost, as it does after a timeout. The timeout has answered for that
-// flight. The first repeat that arrives makes the rest of it count as lost, which
-// is no new loss.
-//
-// +checklocks:rc.snd.ep.mu
-func (rc *rackControl) repeatsLostFlight() bool {
-	snd := rc.snd
-	if snd.writeNext == nil || snd.writeNext.xmitCount == 0 {
-		return false
-	}
-	for seg := snd.writeList.Front(); seg != nil && seg != snd.writeNext; seg = seg.Next() {
-		if seg.lost && !snd.ep.scoreboard.IsSACKED(seg.sackBlock()) {
-			return false
-		}
-	}
-	return true
 }
 
 // update will update the RACK related fields when an ACK has been received.
