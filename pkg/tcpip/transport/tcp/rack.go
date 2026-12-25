@@ -111,8 +111,7 @@ func (rc *rackControl) handleLoss(numLost int, currentEpochLost bool) bool {
 	}
 	snd := rc.snd
 	if !snd.FastRecovery.Active {
-		snd.cc.HandleLossDetected()
-		snd.enterRecovery()
+		snd.respondToLoss()
 		return true
 	}
 	if currentEpochLost {

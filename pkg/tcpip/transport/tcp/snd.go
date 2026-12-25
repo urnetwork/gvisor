@@ -1245,14 +1245,26 @@ func (s *sender) isAssignedSequenceNumber(seg *segment) bool {
 //
 // +checklocks:s.ep.mu
 func (s *sender) SetPipe() {
-	// If SACK isn't permitted or it is permitted but recovery is not active
-	// then ignore pipe calculations.
-	if !s.ep.SACKPermitted || !s.FastRecovery.Active {
+	// The running count holds until something is selectively acknowledged. From
+	// then on that has left the network, in recovery and before it (RFC 6675
+	// section 5 step 3.2), and the cumulative acknowledgement doesn't take it
+	// off again.
+	if !s.ep.SACKPermitted || (!s.FastRecovery.Active && s.ep.scoreboard.Empty()) {
 		return
 	}
 	pipe := 0
 	smss := seqnum.Size(s.ep.scoreboard.SMSS())
-	for s1 := s.writeList.Front(); s1 != nil && s1.payloadSize() != 0 && s.isAssignedSequenceNumber(s1); s1 = s1.Next() {
+	// After a timeout writeNext is back at the first segment. What follows it
+	// was given up and isn't in the network until it is sent again.
+	for s1 := s.writeList.Front(); s1 != nil && s1 != s.writeNext && s.isAssignedSequenceNumber(s1); s1 = s1.Next() {
+		if s1.payloadSize() == 0 {
+			// The FIN counts as a packet: its timer only runs while something is
+			// on its way.
+			if !s1.lost && !s.ep.scoreboard.IsSACKED(s1.sackBlock()) {
+				pipe++
+			}
+			break
+		}
 		// With GSO each segment can be much larger than SMSS. So check the segment
 		// in SMSS sized ranges.
 		segEnd := s1.sequenceNumber.Add(seqnum.Size(s1.payloadSize()))
@@ -1296,7 +1308,7 @@ func (s *sender) SetPipe() {
 			}
 			// SetPipe():
 			//    (b) If S1 <= HighRxt, Pipe is incremented by 1.
-			if s1.sequenceNumber.LessThanEq(s.FastRecovery.HighRxt) {
+			if s.FastRecovery.Active && s1.sequenceNumber.LessThanEq(s.FastRecovery.HighRxt) {
 				pipe++
 			}
 		}
@@ -1362,9 +1374,26 @@ func (s *sender) detectLoss(seg *segment) (fastRetransmit bool) {
 		s.DupAckCount = 0
 		return false
 	}
+	s.respondToLoss()
+	return true
+}
+
+// respondToLoss sets the congestion window after a first loss and enters
+// recovery. Before that the running count leaves out what was selectively
+// acknowledged. The response is to the whole flight (RFC 5681 section 3.1), and
+// recovery counts anew.
+//
+// +checklocks:s.ep.mu
+func (s *sender) respondToLoss() {
+	if s.ep.SACKPermitted {
+		for seg := s.writeList.Front(); seg != nil && seg != s.writeNext && !s.ep.scoreboard.Empty(); seg = seg.Next() {
+			if s.ep.scoreboard.IsSACKED(seg.sackBlock()) {
+				s.Outstanding += s.pCount(seg, s.MaxPayloadSize)
+			}
+		}
+	}
 	s.cc.HandleLossDetected()
 	s.enterRecovery()
-	return true
 }
 
 // isDupAck determines if seg is a duplicate ack as defined in
