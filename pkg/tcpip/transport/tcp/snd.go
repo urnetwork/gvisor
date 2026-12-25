@@ -1249,9 +1249,15 @@ func (s *sender) SetPipe() {
 	// then on that has left the network, in recovery and before it (RFC 6675
 	// section 5 step 3.2), and the cumulative acknowledgement doesn't take it
 	// off again.
-	if !s.ep.SACKPermitted || (!s.FastRecovery.Active && s.ep.scoreboard.Empty()) {
-		return
+	if s.ep.SACKPermitted && (s.FastRecovery.Active || !s.ep.scoreboard.Empty()) {
+		s.countPipe()
 	}
+}
+
+// countPipe is SetPipe without the question whether anything has to be counted.
+//
+// +checklocks:s.ep.mu
+func (s *sender) countPipe() {
 	pipe := 0
 	smss := seqnum.Size(s.ep.scoreboard.SMSS())
 	// After a timeout writeNext is back at the first segment. What follows it
@@ -1303,7 +1309,10 @@ func (s *sender) SetPipe() {
 			// NOTE: here we mark the whole segment as lost. We do not try
 			// and test every byte in our write buffer as we maintain our
 			// pipe in terms of outstanding packets and not bytes.
-			if !s.ep.scoreboard.IsRangeLost(sb) {
+			//
+			// After a timeout, what is named behind a segment that was sent
+			// again says nothing about the repeat, which is on its way.
+			if !s.ep.scoreboard.IsRangeLost(sb) || (!s.FastRecovery.Active && s1.xmitCount > 1) {
 				pipe++
 			}
 			// SetPipe():
@@ -1763,6 +1772,11 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			s.resendTimer.enable(s.RTO)
 		}
 
+		// A segment larger than a packet can have left the count in part, and
+		// one taken for lost as a whole. Then the count is made anew once this
+		// acknowledgement is applied.
+		recount := s.ep.SACKPermitted && (s.FastRecovery.Active || !s.ep.scoreboard.Empty())
+
 		// Remove all acknowledged data from the write list.
 		acked := s.SndUna.Size(ack)
 		s.SndUna = ack
@@ -1845,7 +1859,9 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			s.Outstanding = 0
 		}
 
-		s.SetPipe()
+		if recount {
+			s.countPipe()
+		}
 
 		// If all outstanding data was acknowledged the disable the timer.
 		// RFC 6298 Rule 5.3

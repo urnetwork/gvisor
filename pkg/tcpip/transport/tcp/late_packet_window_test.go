@@ -9,6 +9,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
 // An acknowledgement that names one range past the first missing packet.
@@ -222,4 +223,63 @@ func TestEndOfAConnectionIsRepeatedAfterALostPacket(t *testing.T) {
 	c.receive(t, at(count), c.ep.snd.SndWnd, nil)
 	c.receive(t, at(count+1), c.ep.snd.SndWnd, nil)
 	c.requireEndRepeated(t, fin)
+}
+
+// Without RACK too, the window holds after a timeout: a repeat is on its way, whatever is
+// named of the packets that were sent before it.
+func TestRepeatsAfterATimeoutKeepToTheWindowWithoutRack(t *testing.T) {
+	c := newPTOTestContext(t)
+	c.ep.mu.Lock()
+	defer c.ep.mu.Unlock()
+	c.ep.tcpRecovery = 0
+	s := c.ep.snd
+	const window = 14
+	s.SndCwnd = window
+	start := s.SndNxt
+	at := func(index int) seqnum.Value { return start.Add(seqnum.Size(index * ptoTestPayloadSize)) }
+	for range window {
+		c.write(bytes.Repeat([]byte{0x45}, ptoTestPayloadSize))
+	}
+	c.sent()
+	for c.ep.stack.Stats().TCP.Timeouts.Value() == 0 {
+		c.advance(10 * time.Millisecond)
+	}
+	repeats := len(c.sent())
+	c.advance(50 * time.Millisecond)
+	for named := 1; named <= 5; named++ {
+		// the first repeat has arrived, and one more packet of the old flight
+		c.receiveSack(t, at(1), at(window-named), at(window))
+		repeats += len(c.sent())
+		if onTheirWay := repeats - 1; s.SndCwnd < onTheirWay {
+			t.Fatalf("%d repeats are on their way after %d were named, the window is %d", onTheirWay, named, s.SndCwnd)
+		}
+	}
+}
+
+// Segments larger than a packet keep to the window too when a part of one was named before
+// the rest arrived.
+func TestLargeSegmentsKeepToTheWindowAfterALatePacket(t *testing.T) {
+	c := newPTOTestContext(t)
+	c.ep.mu.Lock()
+	defer c.ep.mu.Unlock()
+	s := c.ep.snd
+	s.gso = true
+	c.ep.gso = stack.GSO{Type: stack.GSOTCPv4, MSS: ptoTestPayloadSize, MaxSize: 32768}
+	const segment = 10
+	s.SndCwnd, s.SndWnd = 40, 1<<24
+	start := s.SndNxt
+	at := func(index int) seqnum.Value { return start.Add(seqnum.Size(index * ptoTestPayloadSize)) }
+	for range 12 {
+		c.write(bytes.Repeat([]byte{0x46}, segment*ptoTestPayloadSize))
+	}
+	c.advance(100 * time.Millisecond)
+	// the first packet of each of two segments arrives after the two that follow it
+	c.receiveSack(t, at(0), at(1), at(3))
+	c.receive(t, at(3), s.SndWnd, nil)
+	c.receive(t, at(segment), s.SndWnd, nil)
+	c.receiveSack(t, at(segment), at(segment+1), at(segment+3))
+	c.receive(t, at(2*segment), s.SndWnd, nil)
+	if onTheirWay := int(at(2*segment).Size(s.SndNxt)) / ptoTestPayloadSize; s.SndCwnd < onTheirWay {
+		t.Fatalf("%d packets are on their way, the window is %d", onTheirWay, s.SndCwnd)
+	}
 }
