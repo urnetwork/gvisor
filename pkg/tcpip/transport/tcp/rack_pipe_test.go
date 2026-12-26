@@ -132,10 +132,9 @@ func TestPrivateRACKSuffixSACKKeepsReorderingFlight(t *testing.T) {
 			t.Fatal("not-yet-lost flight was marked or retransmitted before reorder deadline")
 		}
 	}
-	// Before recovery SetPipe deliberately leaves the original outstanding
-	// count intact; even the small SACKed suffix has not been subtracted yet.
-	if s.Outstanding != len(data)+1 {
-		t.Fatalf("pre-recovery original flight changed: outstanding=%d want=%d", s.Outstanding, len(data)+1)
+	// Only the small SACKed suffix has left the network.
+	if s.Outstanding != len(data) {
+		t.Fatalf("pre-recovery original flight changed: outstanding=%d want=%d", s.Outstanding, len(data))
 	}
 }
 
