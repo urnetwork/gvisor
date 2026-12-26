@@ -106,6 +106,12 @@ func (r *renoState) HandleLossDetected() {
 //
 // +checklocks:r.s.ep.mu
 func (r *renoState) HandleRTOExpired() {
+	if r.s.SndCwnd == 1 {
+		// No new data was acknowledged since the last timeout. The threshold
+		// holds (RFC 5681 section 3.1).
+		return
+	}
+
 	// We lost a packet, so reduce ssthresh.
 	r.reduceSlowStartThreshold()
 
